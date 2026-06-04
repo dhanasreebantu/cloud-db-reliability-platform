@@ -1,0 +1,40 @@
+# config/config.example.yaml
+# Copy to config.yaml and fill in your values.
+# All values can be overridden via environment variables.
+
+database:
+  instance_id: "my-rds-instance"
+  host: "my-rds.xxxx.us-east-1.rds.amazonaws.com"
+  port: 5432
+  name: "mydb"
+  user: "dbadmin"
+  password: "changeme"        # Use Secrets Manager in production!
+  engine: "postgresql"        # postgresql | mysql
+  secret_name: ""             # AWS Secrets Manager secret name (optional)
+
+aws:
+  region: "us-east-1"
+  s3_bucket: "my-db-reliability-reports"
+  sns_topic_arn: "arn:aws:sns:us-east-1:123456789012:db-reliability-alerts"
+  slack_webhook_url: ""       # Optional Slack incoming webhook URL
+
+thresholds:
+  cpu_utilization_pct: 80
+  freeable_memory_mb: 256
+  free_storage_gb: 10
+  db_connections: 100
+  replica_lag_sec: 30
+  slow_query_sec: 2.0
+  read_iops: 1000
+  write_iops: 1000
+
+schedules:
+  health_check_minutes: 5
+  slow_query_minutes: 15
+  backup_verification_cron: "0 2 * * ? *"    # Daily 02:00 UTC
+  performance_report_cron: "0 0 ? * SUN *"   # Weekly Sunday
+
+reporting:
+  report_days: 7               # Days of history in weekly report
+  max_slow_queries: 100        # Max slow queries to store per run
+  log_lookback_minutes: 15     # CW Logs lookback window

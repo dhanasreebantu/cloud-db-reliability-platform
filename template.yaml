@@ -1,0 +1,232 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+
+Description: >
+  Cloud Database Reliability Platform
+  Automated RDS monitoring, backup verification, slow query detection, and alerting.
+
+Globals:
+  Function:
+    Runtime: python3.11
+    Timeout: 900
+    MemorySize: 512
+    Environment:
+      Variables:
+        DB_INSTANCE_ID: !Ref DBInstanceId
+        DB_HOST: !Ref DBHost
+        DB_PORT: !Ref DBPort
+        DB_NAME: !Ref DBName
+        DB_USER: !Ref DBUser
+        DB_PASSWORD: !Ref DBPassword
+        DB_ENGINE: !Ref DBEngine
+        S3_BUCKET: !Ref S3Bucket
+        SNS_TOPIC_ARN: !Ref AlertTopic
+        SLOW_QUERY_THRESHOLD: !Ref SlowQueryThreshold
+        LOG_LEVEL: INFO
+
+Parameters:
+  DBInstanceId:
+    Type: String
+    Description: RDS DB Instance Identifier
+  DBHost:
+    Type: String
+    Description: RDS endpoint hostname
+  DBPort:
+    Type: String
+    Default: "5432"
+  DBName:
+    Type: String
+    Description: Database name
+  DBUser:
+    Type: String
+    Description: Database username
+  DBPassword:
+    Type: String
+    NoEcho: true
+    Description: Database password
+  DBEngine:
+    Type: String
+    Default: postgresql
+    AllowedValues: [postgresql, mysql]
+  S3Bucket:
+    Type: String
+    Description: S3 bucket for reports and logs
+  SlowQueryThreshold:
+    Type: String
+    Default: "2.0"
+    Description: Slow query threshold in seconds
+  AlertEmailEndpoint:
+    Type: String
+    Description: Email address for alert notifications
+
+Resources:
+  # ── S3 Bucket ─────────────────────────────────────────────────────────────
+  ReportsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref S3Bucket
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: CleanupOldReports
+            Status: Enabled
+            ExpirationInDays: 90
+
+  # ── SNS Topic ──────────────────────────────────────────────────────────────
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub db-reliability-alerts-${DBInstanceId}
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmailEndpoint
+
+  # ── IAM Role ───────────────────────────────────────────────────────────────
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DBReliabilityPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - rds:DescribeDBInstances
+                  - rds:DescribeDBSnapshots
+                  - rds:RestoreDBInstanceFromDBSnapshot
+                  - rds:DeleteDBInstance
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - cloudwatch:GetMetricStatistics
+                  - cloudwatch:PutMetricAlarm
+                  - cloudwatch:DescribeAlarms
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - logs:FilterLogEvents
+                  - logs:GetLogEvents
+                  - logs:DescribeLogGroups
+                  - logs:DescribeLogStreams
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub arn:aws:s3:::${S3Bucket}
+                  - !Sub arn:aws:s3:::${S3Bucket}/*
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref AlertTopic
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: "*"
+
+  # ── Health Check Function ──────────────────────────────────────────────────
+  HealthCheckFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub db-health-check-${DBInstanceId}
+      Handler: lambda/handlers.health_check_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Events:
+        ScheduledHealthCheck:
+          Type: Schedule
+          Properties:
+            Schedule: rate(5 minutes)
+            Description: Run DB health checks every 5 minutes
+            Enabled: true
+
+  # ── Backup Verifier Function ───────────────────────────────────────────────
+  BackupVerifierFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub db-backup-verifier-${DBInstanceId}
+      Handler: lambda/handlers.backup_verifier_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 900
+      Events:
+        DailyBackupVerification:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 2 * * ? *)
+            Description: Verify RDS backups daily at 02:00 UTC
+            Enabled: true
+
+  # ── Slow Query Detector Function ───────────────────────────────────────────
+  SlowQueryDetectorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub db-slow-query-detector-${DBInstanceId}
+      Handler: lambda/handlers.slow_query_detector_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Events:
+        ScheduledSlowQueryCheck:
+          Type: Schedule
+          Properties:
+            Schedule: rate(15 minutes)
+            Description: Detect slow queries every 15 minutes
+            Enabled: true
+
+  # ── Performance Reporter Function ──────────────────────────────────────────
+  PerformanceReporterFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub db-performance-reporter-${DBInstanceId}
+      Handler: lambda/handlers.performance_reporter_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Events:
+        WeeklyReport:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 0 ? * SUN *)
+            Description: Generate weekly performance report every Sunday
+            Enabled: true
+
+  # ── Alert Manager Function ─────────────────────────────────────────────────
+  AlertManagerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub db-alert-manager-${DBInstanceId}
+      Handler: lambda/handlers.alert_manager_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Events:
+        AlertTrigger:
+          Type: SNS
+          Properties:
+            Topic: !Ref AlertTopic
+
+  # ── Alarm Provisioner Function (one-time) ─────────────────────────────────
+  AlarmProvisionerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub db-alarm-provisioner-${DBInstanceId}
+      Handler: lambda/handlers.alarm_provisioner_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+
+Outputs:
+  AlertTopicArn:
+    Description: SNS Topic ARN for alerts
+    Value: !Ref AlertTopic
+  ReportsBucketName:
+    Description: S3 Bucket for reports
+    Value: !Ref S3Bucket
+  HealthCheckFunctionArn:
+    Value: !GetAtt HealthCheckFunction.Arn
+  BackupVerifierFunctionArn:
+    Value: !GetAtt BackupVerifierFunction.Arn
